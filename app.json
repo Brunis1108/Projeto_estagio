@@ -1,0 +1,20 @@
+﻿{
+  "expo": {
+    "name": "DecoraCerto",
+    "slug": "decora-certo",
+    "orientation": "portrait",
+    "platforms": ["ios", "android"],
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#FCFAF7",
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Selecione fotos para seu perfil e seus produtos.",
+          "cameraPermission": "Fotografe seus produtos ou seu perfil.",
+          "microphonePermission": false
+        }
+      ]
+    ]
+  }
+}

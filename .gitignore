@@ -1,0 +1,11 @@
+﻿node_modules/
+.expo/
+.npm-cache/
+dist/
+*.log
+
+*.zip
+*.tgz
+.env
+.env.*
+!.env.example
