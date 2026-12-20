@@ -43,7 +43,7 @@ export function firstScreens({
   choose,
   select,
   photo,
-  demo,
+  authenticate, openLocal, editProfile, recover, inPeriod, parseDate,
   confirm,
   metrics,
   newProduct,
@@ -62,7 +62,7 @@ export function firstScreens({
   production,
   produce,
   profile,
-  saveProfile,
+
   categories,
   payments,
   money,
@@ -225,15 +225,11 @@ export function firstScreens({
               { justifyContent: 'space-between', flexWrap: 'wrap' },
             ]}
           >
-            <Tap style={s.row} on={() => patch({ remember: !v.remember })}>
-              <I size={17} name={v.remember ? 'check-square' : 'square'} />
-              <T size={13}>Lembrar de mim</T>
-            </Tap>
             {link('Esqueceu a senha?', () => go(7))}
           </View>
           {btn('Entrar', () =>
             v.login && v.password?.length >= 6
-              ? root(18, { password: '' })
+              ? authenticate(false)
               : patch({
                   error:
                     'E-mail, telefone ou senha incorretos. Confira e tente de novo.',
@@ -245,7 +241,20 @@ export function firstScreens({
             <View style={[flex, { height: 1, backgroundColor: line }]} />
           </View>
           {btn('Criar conta', () => go(11), true, ink)}
+          {link('Usar somente neste celular', () => openLocal())}
         </View>
+      )
+      break
+    case 6:
+      heading = 'Empresa local'
+      body = (
+        <>
+          {note('Você pode trabalhar sem internet desde o primeiro uso. Esta empresa fica apenas neste celular e não é enviada ao servidor.')}
+          {note('Quem tiver acesso ao aparelho desbloqueado poderá abrir a empresa sem senha. Desinstalar o app ou limpar os dados pode apagar todos os registros.')}
+          {field('Nome da empresa', 'business')}
+          {field('Seu nome', 'name')}
+          {btn('Criar empresa local', () => openLocal(true))}
+        </>
       )
       break
     case 7:
@@ -268,9 +277,9 @@ export function firstScreens({
             </>
           ) : p === 8 ? (
             <>
-              {note('Na demonstração, digite seis números para continuar.')}
+              {note('Digite o código enviado ao contato cadastrado.')}
               {field('Código', 'code', '000000', 'number-pad')}
-              {link('Reenviar código', () => demo('Reenviar código'))}
+              {link('Reenviar código', () => recover(7))}
             </>
           ) : (
             <>
@@ -288,7 +297,7 @@ export function firstScreens({
                     ? /^\d{6}$/.test(v.code)
                     : v.passNew?.length >= 6 && v.passNew === v.passAgain
               )
-                ? go(p + 1)
+                ? recover(p)
                 : Alert.alert('Confira os dados informados.'),
           )}
         </>
@@ -305,13 +314,19 @@ export function firstScreens({
       body = (
         <>
           <T style={center}>Vamos começar! Preencha seus dados.</T>
-          {photo('avatar', v.avatar)}
+          {field('Nome da empresa', 'business')}
           {field('Nome completo', 'name', 'Digite seu nome')}
           {field('E-mail', 'email', 'Digite seu e-mail', 'email-address')}
           {field('Telefone', 'phone', '(00) 00000-0000', 'phone-pad')}
           {field('Senha', 'passSignup', 'Crie uma senha')}
           {link('Termos de uso e privacidade', () => go(13))}
+          <Tap style={s.row} on={() => patch({ accepted: !v.accepted })}>
+            <I name={v.accepted ? 'check-square' : 'square'} />
+            <T>Aceito os termos e a política de privacidade</T>
+          </Tap>
           {btn('Cadastrar', () => {
+            if (!v.business?.trim() || !v.accepted)
+              return Alert.alert('Informe a empresa e aceite os termos.')
             if (
               !v.name ||
               !(v.phone || v.email) ||
@@ -320,13 +335,7 @@ export function firstScreens({
               return Alert.alert(
                 'Informe nome, contato e senha de pelo menos 6 caracteres.',
               )
-            saveProfile({
-              ...profile,
-              name: v.name,
-              email: v.email,
-              phone: v.phone,
-            })
-            go(14, { passSignup: '' })
+            return authenticate(true)
           })}
         </>
       )
@@ -337,7 +346,7 @@ export function firstScreens({
         <>
           {title('Seus dados são seus')}
           {note(
-            'Esta é uma demonstração. Use apenas informações fictícias. Os dados preenchidos ficam na memória do aplicativo durante o uso.',
+            'Seus dados de contato, fotos e registros da empresa ficam no celular e, para contas conectadas, também no servidor. Cadastre apenas dados que você tem autorização para usar. Você pode editar seus dados ou excluir a conta no perfil.',
           )}
           {btn('Entendi', back)}
         </>
@@ -369,20 +378,18 @@ export function firstScreens({
             <>
               {field('Nome do seu negócio ou grupo', 'business')}
               {field('Cidade', 'city')}
-              {field('Estado', 'state')}
+              {field('UF (duas letras)', 'state')}
             </>
           )}
           {btn('Continuar', () => {
-            if (p === 16)
-              saveProfile({
-                ...profile,
-                business: v.business || profile.business,
-                city: v.city,
-                state: v.state,
-              })
+            if (p === 16) {
+              if (!v.business?.trim()) return Alert.alert('Informe sua empresa.')
+              return editProfile({ business_name: v.business.trim(), city: v.city,
+                state: v.state?.toUpperCase(), kind: v.role, produces: v.makes }, () => root(17))
+            }
             go(p + 1)
           })}
-          {link('Pular', () => go(17))}
+          {link('Pular', () => root(17))}
         </>
       )
       break
@@ -403,7 +410,7 @@ export function firstScreens({
       )
       break
     case 18: {
-      const today = sales.filter((x) => x.day === 'Hoje').flatMap((x) => x.cart)
+      const today = sales.filter((x) => x.day === date).flatMap((x) => x.cart)
       body = (
         <>
           <Tap
@@ -435,7 +442,7 @@ export function firstScreens({
             ['Pedidos', String(sales.length), purple, () => go(41)],
             ['Produtos em falta', String(low.length), red, () => go(19)],
             [
-              'Lucro de hoje',
+              'Lucro bruto de hoje',
               money(
                 today.reduce((a, x) => a + (x.price - x.cost) * x.count, 0),
               ),
@@ -545,11 +552,15 @@ export function firstScreens({
           ? 'Nova matéria-prima'
           : 'Novo produto'
       const save = () => {
-        if (!v.itemName?.trim() || num(v.price) < 0 || num(v.qty) < 0)
+        if (items.some(a => a !== (edit ? current : null) &&
+          a.name.toLowerCase() === v.itemName?.trim().toLowerCase()))
+          return Alert.alert('Já existe um item com esse nome.')
+        if (!v.itemName?.trim() || (!raw && num(v.price) <= 0) || [v.price, v.cost, v.qty, v.min].some(value =>
+          value && !/^\d+([.,]\d{1,2})?$/.test(String(value))))
           return Alert.alert('Confira o nome, o preço e a quantidade.')
         const x = {
           id: edit ? current.id : Date.now(),
-          name: v.itemName,
+          name: v.itemName.trim(),
           price: num(v.price),
           cost: num(v.cost),
           qty: num(v.qty),
@@ -648,7 +659,7 @@ export function firstScreens({
                 price: '',
                 qty: '',
                 min: '',
-                vendor: '',
+                vendor: '', cost: '', category: '',
               })
       body = (
         <>
@@ -698,6 +709,7 @@ export function firstScreens({
           )}
           {field('Data', 'day')}
           {btn('Salvar', () => {
+            if (!parseDate(v.day)) return Alert.alert('Informe a data no formato DD/MM/AAAA.')
             if (current.qty + diff < 0)
               return Alert.alert('Estoque insuficiente.')
             update(
@@ -736,7 +748,7 @@ export function firstScreens({
         <>
           {btn('Registrar produção', add, false, purple, 'plus')}
           {title('Registros recentes')}
-          {production.map((a, i) => (
+          {production.map(({ summary: a }, i) => (
             <View key={i} style={s.card}>
               <T>{a}</T>
             </View>
@@ -785,6 +797,7 @@ export function firstScreens({
             )
           )}
           {btn(p === 39 ? 'Confirmar produção' : 'Continuar', () => {
+            if (!parseDate(v.day)) return Alert.alert('Confira a data.')
             if (!v.made) return Alert.alert('Selecione um produto.')
             if (p < 39) return go(p + 1)
             if (used.some((x) => x.qty < (v[materialKey(x)] || 1)))
@@ -802,7 +815,7 @@ export function firstScreens({
               })),
             )
             const summary = v.made + ' • ' + v.count + ' • ' + v.day
-            produce([summary, ...production])
+            produce([{ summary, day: v.day }, ...production])
             record(['Produção • ' + summary, ...history])
             root(40)
           })}
@@ -827,7 +840,7 @@ export function firstScreens({
           {choices('', 'filter', ['Hoje', 'Semana', 'Mês', 'Todas'])}
           {btn('Nova venda', add, false, purple, 'plus')}
           {sales
-            .filter((x) => v.filter !== 'Hoje' || x.day === 'Hoje')
+            .filter((x) => inPeriod(x.day, v.filter || 'Todas'))
             .map((x, i) => (
               <Tap key={i} on={() => go(42, { sale: x })} style={s.card}>
                 {pair(x.client, money(total(x.cart)), green)}
@@ -856,7 +869,7 @@ export function firstScreens({
         })
       const buttons = (
         <>
-          {btn('Imprimir comprovante', () => demo('Imprimir comprovante'))}
+
           {btn('Compartilhar', share, true, ink, 'share-2')}
         </>
       )
@@ -917,6 +930,7 @@ export function firstScreens({
                             (sale.cart.find((y) => y.id === x.id)?.count || 0),
                         })),
                       )
+                      record(['Cancelamento • ' + sale.client, ...history])
                       saveSales(sales.filter((x) => x !== sale))
                       back()
                     },
@@ -961,14 +975,15 @@ export function firstScreens({
           return
         }
         if (p === 50)
-          return v.payment && (v.payment !== 'Fiado' || v.due)
+          return v.payment && (v.payment !== 'Fiado' || parseDate(v.due))
             ? go(52)
             : Alert.alert('Confira o pagamento.')
         const x = {
-          cart,
+          cart: cart.map(({ photo, ...line }) => line),
           client: v.client,
           payment: v.payment,
-          day: 'Hoje',
+          day: date,
+          id: Date.now(),
           due: v.payment === 'Fiado' ? v.due : null,
         }
         saveSales([x, ...sales])

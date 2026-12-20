@@ -3,6 +3,7 @@ import {
   View,
   ScrollView,
   StatusBar,
+  AppState,
   KeyboardAvoidingView,
   Platform,
   Alert,
@@ -27,7 +28,7 @@ import {
   Mark,
   Brand,
   Thumb,
-  Chart,
+
   s,
   purple,
   ink,
@@ -44,41 +45,19 @@ const tabs = [
   [67, 'Relatórios', 'bar-chart-2'],
   [75, 'Mais', 'menu'],
 ]
-const initial = [
-  ['Bandeja de Madeira', 60, 28, 4, 6, require('./image1.png')],
-  ['Kit Porta Copos', 35, 14, 8, 3, require('./image2.png')],
-  ['Vaso Decorativo', 45, 20, 15, 5, null, 'sun'],
-  ['Porta Retrato', 25, 10, 12, 4, null, 'image'],
-  ['Madeira', 12, 0, 20, 10, null, 'layers'],
-  ['Tinta Acrílica', 8, 0, 5, 10, null, 'droplet'],
-  ['Pincel', 9, 0, 12, 5, null, 'edit-2'],
-  ['Cola Branca', 6, 0, 2, 5, null, 'triangle'],
-].map(([name, price, cost, qty, min, photo, icon], id) => ({
-  name,
-  price,
-  cost,
-  qty,
-  min,
-  photo,
-  icon,
-  id,
-  unit: id === 4 ? 'kg' : 'un',
-  category: 'Artesanato',
-  raw: id > 3,
-}))
-const contacts = [
-  'Antônia Ribeiro',
-  'Mercadinho da Praça',
-  'Maria Souza',
-  'Casa do Vidro',
-  'Madeireira Central',
-].map((name, i) => ({
-  name,
-  supplier: i > 2,
-  phone: '(77) 99999-0000',
-  city: 'Vitória da Conquista',
-  note: '',
-}))
+import * as store from './offline'
+import * as Network from 'expo-network'
+import { request } from './api'
+import { inPeriod, parseDate } from './dates'
+
+const emptyCompany = {
+  items: [], people: [], sales: [], history: [], production: [], entries: [], settings: {},
+}
+const preferenceKeys = ['94', '95', '96', '97', 'size', 'Mais contraste', 'avatar', 'logo', 'address']
+const profileOf = user => ({
+  name: user.name, email: user.email || '', phone: user.phone || '',
+  business: user.business_name || user.name, city: user.city || '', state: user.state || '',
+})
 const money = (n) =>
   'R$ ' +
   Number(n).toLocaleString('pt-BR', {
@@ -86,7 +65,6 @@ const money = (n) =>
     maximumFractionDigits: 2,
   })
 const num = (v) => Number(String(v ?? '').replace(',', '.')) || 0
-const date = new Date().toLocaleDateString('pt-BR')
 const total = (list) => list.reduce((a, x) => a + x.price * x.count, 0)
 const flex = { flex: 1 },
   center = { textAlign: 'center' },
@@ -123,44 +101,225 @@ function Mobile() {
       'Outro',
     ],
     payments = v[95] || ['Dinheiro', 'Pix', 'Cartão', 'Fiado']
-  const [items, update] = useState(initial),
-    [people, savePeople] = useState(contacts)
-  const [sales, saveSales] = useState([
-    {
-      client: contacts[0].name,
-      cart: [{ ...initial[0], count: 2 }],
-      payment: 'Dinheiro',
-      day: 'Hoje',
-    },
-    {
-      client: 'Maria Souza',
-      cart: [{ ...initial[1], count: 1 }],
-      payment: 'Pix',
-      day: 'Hoje',
-    },
-    {
-      client: 'Venda avulsa',
-      cart: [{ ...initial[3], count: 1 }],
-      payment: 'Dinheiro',
-      day: 'Ontem',
-    },
-  ])
-  const [history, record] = useState([
-    'Entrada de 10 un • Kit Porta Copos',
-    'Saída de 2 un • Bandeja de Madeira',
-  ])
-  const [production, produce] = useState([
-    'Bandeja de Madeira • 5 un',
-    'Kit Porta Copos • 10 un',
-  ])
-  const [entries, post] = useState([
-    { name: 'Vendas', amount: 2450 },
-    { name: 'Materiais', amount: -1250 },
-  ])
-  const [profile, saveProfile] = useState({
-    name: 'Artesã Criativa',
-    email: 'artesa@exemplo.com',
-    business: 'DecoraCerto',
+  const now = new Date()
+  const date = [now.getDate(), now.getMonth() + 1, now.getFullYear()]
+    .map(value => String(value).padStart(2, '0')).join('/')
+  const [items, update] = useState([])
+  const [people, savePeople] = useState([])
+  const [sales, saveSales] = useState([])
+  const [history, record] = useState([])
+  const [production, produce] = useState([])
+  const [entries, post] = useState([])
+  const [profile, saveProfile] = useState({})
+  const [session, setSession] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState(null)
+  const active = React.useRef(false)
+  const account = React.useRef(null)
+  const [syncInfo, reportSync] = useState({ state: 'idle' })
+  const local = session?.id === store.localId
+  const settingsJSON = JSON.stringify(Object.fromEntries(Object.entries(v).filter(([key]) =>
+    preferenceKeys.includes(key) || /^task\d+$/.test(key))))
+  // Evita serializar o estoque e todas as fotos a cada tecla digitada.
+  const snapshot = React.useMemo(() => JSON.stringify({
+    items, people, sales, history, production, entries, settings: JSON.parse(settingsJSON),
+  }), [items, people, sales, history, production, entries, settingsJSON])
+  const dirty = session && snapshot !== session.saved
+  const ledger = [
+    ...sales.filter(x => !x.due || x.received).map(x => ({
+      name: 'Venda • ' + x.client, amount: total(x.cart), day: x.received || x.day,
+    })),
+    ...entries,
+  ]
+  function restore(data) {
+    update(data.items)
+    savePeople(data.people)
+    saveSales(data.sales)
+    record(data.history)
+    produce(data.production)
+    post(data.entries)
+    set(data.settings)
+    // MySQL pode reordenar as chaves do JSON.
+    return JSON.stringify(Object.fromEntries(Object.keys(emptyCompany).map(k => [k, data[k]])))
+  }
+  function close() {
+    account.current = null
+    setSession(null)
+    restore(emptyCompany)
+    saveProfile({})
+    setFailure(null)
+    reportSync({ state: 'idle' })
+    root(5)
+  }
+  const logout = () => run(async () => {
+    await store.forget()
+    close()
+  })
+  async function run(action) {
+    if (active.current) return
+    active.current = true
+    setBusy(true)
+    try {
+      await action()
+    } catch (error) {
+      if (error.status === 401 && session) reportSync({ state: 'expired' })
+      Alert.alert('Não foi possível concluir', error.message)
+    } finally {
+      active.current = false
+      setBusy(false)
+    }
+  }
+  function enter(auth, row, page = 18) {
+    const saved = restore(JSON.parse(row.snapshot))
+    account.current = auth
+    setSession({ ...auth, saved })
+    saveProfile(JSON.parse(row.profile))
+    reportSync({ state: auth.id === store.localId ? 'local' : store.pending(row) ? 'pending' : 'idle' })
+    setFailure(null)
+    root(page)
+  }
+  async function loadCompany({ token, user }, page = 18) {
+    const auth = { id: user.id, token }
+    let row = store.read(user.id)
+    if (!row) {
+      const remote = await request('/company', token)
+      row = store.create(user.id, profileOf(user), remote.payload || emptyCompany, remote.revision)
+    } else {
+      store.saveProfile(user.id, profileOf(user))
+      row = store.read(user.id)
+    }
+    await store.remember(auth)
+    enter(auth, row, page)
+  }
+  const openLocal = (creating = false) => run(async () => {
+    const auth = { id: store.localId }
+    let row = store.read(auth.id)
+    if (!row && !creating) return go(6, { name: '', business: '' })
+    if (!row) {
+      if (!v.name?.trim() || !v.business?.trim()) return Alert.alert('Informe seu nome e sua empresa.')
+      row = store.create(auth.id, profileOf({ name: v.name.trim(), business_name: v.business.trim() }), emptyCompany)
+    }
+    await store.remember(auth)
+    enter(auth, row)
+  })
+  function persist() {
+    try {
+      store.save(session.id, snapshot)
+      setSession({ ...session, saved: snapshot })
+      setFailure(null)
+      if (!local && !['conflict', 'expired'].includes(syncInfo.state)) reportSync({ state: 'pending' })
+    } catch (error) {
+      setFailure(error.message)
+    }
+  }
+  React.useLayoutEffect(() => {
+    if (dirty && !failure && !busy) persist()
+  }, [snapshot, session, failure, busy])
+
+  async function synchronize() {
+    const auth = account.current
+    if (!auth || auth.id === store.localId) return
+    try {
+      const result = await store.sync(auth)
+      if (account.current === auth) reportSync(result)
+    } catch (error) {
+      if (account.current !== auth) return
+      const state = error.status === 401 ? 'expired'
+        : [400, 403, 404, 413, 422].includes(error.status) ? 'error' : 'offline'
+      reportSync({ state, message: error.message })
+    }
+  }
+  useEffect(() => {
+    if (!session || local || ['conflict', 'expired', 'error'].includes(syncInfo.state)) return
+    const trySync = () => { void synchronize() }
+    const timer = setTimeout(trySync, 400)
+    const periodic = setInterval(trySync, 60000)
+    const network = Network.addNetworkStateListener(event => {
+      if (event.isConnected === false) reportSync({ state: 'offline' })
+      else trySync()
+    })
+    const app = AppState.addEventListener('change', state => {
+      if (state === 'active') trySync()
+    })
+    return () => {
+      clearTimeout(timer)
+      clearInterval(periodic)
+      network.remove()
+      app.remove()
+    }
+  }, [session, ['conflict', 'expired', 'error'].includes(syncInfo.state)])
+  const applyCopy = keepLocal => {
+    const row = store.read(session.id)
+    if (syncInfo.state === 'newer' && store.pending(row)) return synchronize()
+    try {
+      store.resolve(session.id, syncInfo.remote, keepLocal)
+    } catch (error) {
+      return Alert.alert('Falha ao atualizar os dados locais', error.message)
+    }
+    if (keepLocal) {
+      reportSync({ state: 'pending' })
+      void synchronize()
+    } else enter(account.current, store.read(session.id))
+  }
+  // Atualizações remotas não devem interromper formulários em edição.
+  useEffect(() => {
+    if (session && p === 18 && !dirty && !busy && syncInfo.state === 'newer')
+      applyCopy(false)
+  }, [p, syncInfo, dirty, busy, session])
+  const statusText = {
+    local: 'Somente neste celular',
+    idle: 'Verificando sincronização…',
+    pending: 'Alterações pendentes',
+    offline: 'Offline • dados no celular',
+    expired: 'Entre novamente para sincronizar',
+    conflict: 'Conflito de versões',
+    error: 'Falha ao sincronizar',
+    newer: 'Atualização disponível',
+    ok: 'Sincronizado',
+  }[syncInfo.state]
+  const renew = () => run(async () => {
+    const result = await request('/auth/login', null, {
+      login: v.syncLogin, password: v.passSync,
+    })
+    if (result.user.id !== session.id) throw new Error('Entre com a mesma conta desta empresa.')
+    await loadCompany(result)
+  })
+  const authenticate = register => run(async () => {
+    const credentials = register ? {
+      name: v.name, phone: v.phone, email: v.email, password: v.passSignup,
+      business_name: v.business.trim(), accepted_terms: v.accepted,
+    } : { login: v.login, password: v.password }
+    const result = await request(register ? '/auth/register' : '/auth/login', null, credentials)
+    if (register) {
+      set({ login: v.email || v.phone })
+      root(5)
+    }
+    await loadCompany(result, register ? 14 : 18)
+    if (register) patch({ business: result.user.business_name })
+  })
+  const editProfile = (fields, next) => run(async () => {
+    const user = local ? {
+      name: profile.name, email: profile.email, phone: profile.phone,
+      business_name: profile.business, city: profile.city, state: profile.state, ...fields,
+    } : (await request('/auth/me', session.token, fields, 'PUT')).user
+    const nextProfile = profileOf(user)
+    store.saveProfile(session.id, nextProfile)
+    saveProfile(nextProfile)
+    next()
+  })
+  const recover = (step) => run(async () => {
+    if (step === 7) {
+      await request('/auth/forgot', null, { login: v.login })
+      if (p === 7) go(8)
+      else Alert.alert('Solicitação enviada.')
+    } else if (step === 8) {
+      const result = await request('/auth/verify-code', null, { login: v.login, code: v.code })
+      go(9, { resetToken: result.reset_token, code: '' })
+    } else {
+      await request('/auth/reset', null, { reset_token: v.resetToken, new_password: v.passNew })
+      set({})
+      root(10)
+    }
   })
   const products = items.filter((x) => !x.raw),
     materials = items.filter((x) => x.raw),
@@ -181,12 +340,21 @@ function Mobile() {
     open(null)
     search('')
     patch({ error: '' })
-    nav((a) => (a.length > 1 ? a.slice(0, -1) : [18]))
+    nav((a) => (a.length > 1 ? a.slice(0, -1) : [session ? 18 : 5]))
   }
   useEffect(() => {
     if (p === 1) {
-      const id = setTimeout(() => root(2), 1300)
-      return () => clearTimeout(id)
+      let cancelled = false
+      store.resume().then(result => {
+        if (cancelled) return
+        if (result) enter(result.auth, result.row)
+        else root(2)
+      }).catch(error => {
+        if (cancelled) return
+        Alert.alert('Falha ao abrir os dados locais', error.message)
+        root(5)
+      })
+      return () => { cancelled = true }
     }
   }, [p])
   useEffect(() => {
@@ -377,9 +545,12 @@ function Mobile() {
                 camera
                   ? Picker.launchCameraAsync
                   : Picker.launchImageLibraryAsync
-              )({ allowsEditing: true, aspect: [1, 1], quality: 0.8 })
-              if (!result.canceled)
-                patch({ [key]: { uri: result.assets[0].uri } })
+              )({ allowsEditing: true, aspect: [1, 1], quality: 0.45, base64: true })
+              if (!result.canceled) {
+                const data = result.assets[0].base64
+                if (!data || data.length > 750000) return Alert.alert('Escolha uma foto menor.')
+                patch({ [key]: { uri: 'data:image/jpeg;base64,' + data } })
+              }
             } catch {
               Alert.alert('Não foi possível abrir a foto.')
             }
@@ -397,11 +568,6 @@ function Mobile() {
       )}
     </Tap>
   )
-  const demo = (label) =>
-    Alert.alert(
-      label,
-      'Prévia do aplicativo. Esta ação será integrada posteriormente.',
-    )
   const confirm = (label, desc, on, action = 'Confirmar') =>
     Alert.alert(label, desc, [
       { text: 'Voltar', style: 'cancel' },
@@ -435,7 +601,7 @@ function Mobile() {
           <T b size={22} c={c} adjustsFontSizeToFit numberOfLines={1}>
             {b}
           </T>
-          {chart && <Chart color={c === ink ? purple : c} />}
+
         </Tap>
       ))}
     </View>
@@ -452,7 +618,7 @@ function Mobile() {
       itemPhoto: null,
     })
   const newSale = () =>
-    go(46, {
+    products.length === 0 ? Alert.alert('Cadastre um produto antes de vender.') : go(46, {
       cart: [],
       client: '',
       product: '',
@@ -526,7 +692,7 @@ function Mobile() {
       choose,
       select,
       photo,
-      demo,
+      authenticate, openLocal, editProfile, recover, inPeriod, parseDate,
       confirm,
       metrics,
       newProduct,
@@ -545,7 +711,7 @@ function Mobile() {
       production,
       produce,
       profile,
-      saveProfile,
+
       categories,
       payments,
       money,
@@ -669,7 +835,7 @@ function Mobile() {
             }),
           )
         const sum = (sign) =>
-          entries.reduce(
+          ledger.reduce(
             (a, x) => a + (sign * x.amount > 0 ? Math.abs(x.amount) : 0),
             0,
           )
@@ -678,7 +844,7 @@ function Mobile() {
             {[
               ['Receitas', 'arrow-up', green, money(sum(1)), 91],
               ['Despesas', 'arrow-down', red, money(sum(-1)), 92],
-              ['Contas', 'list', '#BC7300', 'A receber e a pagar', 63],
+              ['Contas', 'list', '#BC7300', 'A receber', 63],
               [
                 'Fluxo de Caixa',
                 'trending-up',
@@ -733,7 +899,7 @@ function Mobile() {
             method: 'Dinheiro',
             kind: '',
           })
-        body = entries
+        body = ledger
           .filter((x) => p === 93 || x.amount > 0 === (p === 91))
           .map((x, i) => (
             <View key={i} style={s.card}>
@@ -766,12 +932,13 @@ function Mobile() {
             {field('Data', 'day')}
             {select('Forma de pagamento', 'method', payments)}
             {btn('Salvar', () => {
+              if (!parseDate(v.day)) return Alert.alert('Use DD/MM/AAAA.')
               if (num(v.amount) <= 0) return Alert.alert('Informe o valor.')
               post([
                 {
                   name: v.description || v.kind || heading,
                   amount: num(v.amount) * (p === 61 ? -1 : 1),
-                  day: v.day,
+                  day: v.day, method: v.method, kind: v.kind,
                 },
                 ...entries,
               ])
@@ -782,29 +949,14 @@ function Mobile() {
         break
       case 63:
       case 64: {
-        const pay = v.accounts === 'A pagar'
-        const bills = (
-          pay
-            ? [['Madeireira Central', 250, '28/12']]
-            : [
-                ['Dona Lúcia', 120, '20/12'],
-                ['Mercadinho da Praça', 45, '26/12'],
-                ...sales
-                  .filter((x) => x.due)
-                  .map((x) => [x.client, total(x.cart), x.due]),
-              ]
-        ).filter((a) => !v.paid?.includes(a.join('|')))
-        heading =
-          p === 63
-            ? 'A receber e a pagar'
-            : pay
-              ? 'Conta a pagar'
-              : 'Conta a receber'
+        const bills = sales.filter(x => x.due && !x.received)
+          .map(x => [x.client, total(x.cart), x.due, x.id])
+        heading = 'Contas a receber'
         const a = v.bill
         body =
           p === 63 ? (
             <>
-              {choices('', 'accounts', ['A receber', 'A pagar'])}
+
               {box(pair('Total', money(bills.reduce((n, x) => n + x[1], 0))))}
               {bills.map((b, i) => (
                 <View key={i}>
@@ -821,16 +973,12 @@ function Mobile() {
             <>
               {title(a[0])}
               {box(pair('Valor', money(a[1])), pair('Vencimento', a[2]))}
-              {btn(pay ? 'Marcar como pago' : 'Marcar como recebido', () =>
+              {btn('Marcar como recebido', () =>
                 confirm(
-                  'Confirmar ' + (pay ? 'pagamento' : 'recebimento') + '?',
+                  'Confirmar ' + ('recebimento') + '?',
                   money(a[1]),
                   () => {
-                    patch({ paid: [...(v.paid || []), a.join('|')] })
-                    post([
-                      { name: a[0], amount: a[1] * (pay ? -1 : 1), day: date },
-                      ...entries,
-                    ])
+                    saveSales(sales.map(x => x.id === a[3] ? { ...x, received: date } : x))
                     back()
                   },
                 ),
@@ -852,29 +1000,21 @@ function Mobile() {
       case 67: {
         const period = v.period || 'Este mês',
           report = v.report || 'Resumo'
-        const data = {
-          Hoje: [350, 180, 12],
-          'Esta semana': [1320, 610, 18],
-          'Este mês': [5200, 2350, 35],
-          'Mês passado': [4800, 2010, 32],
-          'Últimos 3 meses': [14800, 6420, 103],
-        }[period] || [820, 375, 8]
-        const exportMenu = () =>
-          choose(
-            'Exportar relatório',
-            ['Planilha do Excel', 'Arquivo PDF', 'Imprimir', 'Compartilhar'],
-            (a) =>
-              a === 'Compartilhar'
-                ? Share.share({
-                    message:
-                      period +
-                      ' • Vendas ' +
-                      money(data[0]) +
-                      ' • Lucro ' +
-                      money(data[1]),
-                  })
-                : demo(a),
-          )
+        heading = 'Relatórios'
+        const within = x => inPeriod(x.day, period)
+        const orders = sales.filter(within)
+        const made = production.filter(within)
+        const lines = orders.flatMap(x => x.cart)
+        const revenue = total(lines)
+        const margin = lines.reduce((n, x) => n + (x.price - x.cost) * x.count, 0)
+        const cash = ledger.filter(within)
+        const income = cash.reduce((n, x) => n + Math.max(0, x.amount), 0)
+        const expenses = cash.reduce((n, x) => n - Math.min(0, x.amount), 0)
+        const data = [revenue, margin, orders.length]
+        const exportMenu = () => Share.share({ message: [
+          profile.business, period, 'Vendas ' + money(revenue), 'Lucro bruto ' + money(margin),
+          'Entradas ' + money(income), 'Saídas ' + money(expenses),
+        ].join('\n') })
         body = (
           <>
             <View style={{ gap: 7 }}>
@@ -935,50 +1075,37 @@ function Mobile() {
                     true,
                   ],
                   [
-                    'Lucro',
+                    'Lucro bruto',
                     money(data[1]),
                     green,
                     () => patch({ report: 'Dinheiro' }),
                     true,
                   ],
                   ['Pedidos', data[2], ink, () => go(41)],
-                  ['Ticket médio', money(data[0] / data[2]), ink, () => go(41)],
+                  ['Ticket médio', money(data[2] ? revenue / data[2] : 0), ink, () => go(41)],
                 ])
               : report === 'Vendas'
                 ? box(
-                    title('Vendas por dia'),
-                    <Chart color={purple} />,
-                    pair('Vendas', money(data[0])),
-                    title('Mais vendidos'),
-                    pair('Kit Porta Copos', '24 un'),
-                    pair('Bandeja de Madeira', '21 un'),
-                    pair('Dinheiro', '55%'),
-                    pair('Pix', '45%'),
+                    pair('Vendas', money(revenue)),
+                    ...orders.map((x, i) => <View key={i}>{pair(x.day + ' • ' + x.payment, money(total(x.cart)))}</View>),
                   )
                 : report === 'Produção'
                   ? box(
-                      pair('Produções', production.length),
-                      ...production.map((a, i) => <T key={i}>{a}</T>),
+                      pair('Produções', made.length),
+                      ...made.map(({ summary: a }, i) => <T key={i}>{a}</T>),
                     )
                   : report === 'Dinheiro'
                     ? box(
-                        pair('Receitas', money(data[0]), green),
-                        pair('Despesas', money(data[0] - data[1]), red),
-                        pair('Lucro', money(data[1]), green),
+                        pair('Receitas', money(income), green),
+                        pair('Despesas', money(expenses), red),
+                        pair('Saldo', money(income - expenses), green),
                       )
                     : box(
                         pair('Itens', items.length),
                         pair('Acabando', low.length, red),
                         ...productRows(low, true),
                       )}
-            {btn('Exportar Excel', exportMenu, true, green, 'file-text')}
-            {btn(
-              'Imprimir',
-              () => demo('Imprimir relatório'),
-              true,
-              purple,
-              'printer',
-            )}
+            {btn('Compartilhar resumo', exportMenu, true, green, 'share-2')}
           </>
         )
         break
@@ -990,10 +1117,10 @@ function Mobile() {
             {field('De', 'from', 'DD/MM/AAAA')}
             {field('Até', 'to', 'DD/MM/AAAA')}
             {btn('Aplicar', () => {
-              if (v.from && v.to) {
+              if (parseDate(v.from) <= parseDate(v.to)) {
                 patch({ period: v.from + ' – ' + v.to })
                 back()
-              }
+              } else Alert.alert('Confira as datas e a ordem do período.')
             })}
           </>
         )
@@ -1015,9 +1142,9 @@ function Mobile() {
               ['Produção', 'scissors', 36],
               ['Estoque / Materiais', 'package', 29],
               ['Financeiro', 'dollar-sign', 60],
-              ['A receber e a pagar', 'calendar', 63],
+              ['A receber', 'calendar', 63],
               ['Configurações', 'settings', 80],
-              ['Backup e sincronização', 'cloud', 98],
+              ['Sincronização', 'cloud', 98],
               ['Ajuda', 'help-circle', 83],
             ])}
           </>
@@ -1028,7 +1155,7 @@ function Mobile() {
           <>
             {photo(
               'avatar',
-              v.avatar === undefined ? require('./image3.png') : v.avatar,
+              v.avatar,
             )}
             <View style={s.center}>
               {title(profile.name)}
@@ -1036,7 +1163,7 @@ function Mobile() {
             </View>
             {menu([
               ['Meus dados', 'user', () => go(77, profile)],
-              ['Minha empresa', 'home', () => go(79, profile)],
+              ['Minha empresa', 'home', () => go(79, { ...profile, street: v.address })],
               ['Configurações', 'settings', 80],
               ['Ajuda', 'help-circle', 83],
               ['Sobre o app', 'info', 81],
@@ -1047,14 +1174,9 @@ function Mobile() {
               () =>
                 confirm(
                   'Sair da conta?',
-                  'Você voltará à tela de entrada.',
-                  () => {
-                    set({
-                      login: v.remember ? v.login : '',
-                      remember: v.remember,
-                    })
-                    root(5)
-                  },
+                  local ? 'A empresa continuará acessível sem senha neste aparelho.' :
+                    'Para entrar novamente você precisará de internet. As alterações locais serão mantidas para a mesma conta.',
+                  logout,
                   'Sair',
                 ),
               true,
@@ -1075,8 +1197,8 @@ function Mobile() {
             : [
                 ['Nome do negócio', 'business'],
                 ['Cidade', 'city'],
-                ['Estado', 'state'],
-                ['Endereço', 'address'],
+                ['UF', 'state'],
+                ['Endereço', 'street'],
               ]
         heading = p === 77 ? 'Meus dados' : 'Minha empresa'
         body = (
@@ -1087,11 +1209,10 @@ function Mobile() {
             ))}
             {btn('Salvar', () => {
               if (!v[fields[0][1]]) return Alert.alert('Informe o nome.')
-              saveProfile({
-                ...profile,
-                ...Object.fromEntries(fields.map(([, k]) => [k, v[k]])),
-              })
-              back()
+              editProfile(p === 77
+                ? { name: v.name, email: v.email, phone: v.phone }
+                : { business_name: v.business, city: v.city, state: v.state?.toUpperCase() },
+                () => { if (p === 79) patch({ address: v.street }); back() })
             })}
           </>
         )
@@ -1106,8 +1227,13 @@ function Mobile() {
             {field('Repita a nova senha', 'passAgain')}
             {btn('Salvar', () => {
               if (v.passNew?.length >= 6 && v.passNew === v.passAgain) {
-                patch({ passCurrent: '', passNew: '', passAgain: '' })
-                back()
+                run(async () => {
+                  await request('/auth/change-password', session.token, {
+                    current_password: v.passCurrent, new_password: v.passNew,
+                  })
+                  patch({ passCurrent: '', passNew: '', passAgain: '' })
+                  back()
+                })
               } else
                 Alert.alert('Confira as senhas. Use pelo menos 6 caracteres.')
             })}
@@ -1125,8 +1251,7 @@ function Mobile() {
             ])}
             {[
               'Mais contraste',
-              'Avisar sobre estoque baixo',
-              'Avisar quando uma conta vencer',
+
             ].map((a) => (
               <View key={a} style={s.row}>
                 <T style={flex}>{a}</T>
@@ -1137,10 +1262,17 @@ function Mobile() {
               </View>
             ))}
             {menu([
-              ['Alterar minha senha', 'lock', 78],
+              ...(!local ? [['Alterar minha senha', 'lock', 78]] : []),
               ['Termos e privacidade', 'file-text', 13],
             ])}
-            {link('Apagar minha conta', () => demo('Apagar conta'), red)}
+            {link('Apagar minha conta', () => confirm(
+              'Excluir a empresa?', 'Todos os registros serão apagados permanentemente.',
+              () => run(async () => {
+                if (!local) await request('/auth/me', session.token, null, 'DELETE')
+                store.remove(session.id)
+                await store.forget()
+                close()
+              }), 'Excluir'), red)}
           </>
         )
         break
@@ -1175,7 +1307,7 @@ function Mobile() {
                 ['Erro ao carregar', 'alert-circle', 87],
               ].filter(([a]) => matches(a)),
             )}
-            {btn('Chamar no WhatsApp', () => demo('Atendimento'), true)}
+
           </>
         )
         break
@@ -1202,7 +1334,7 @@ function Mobile() {
         heading = 'Perguntas frequentes'
         body = box(
           title('Posso usar sem internet?'),
-          note('Esta demonstração funciona localmente depois de carregada.'),
+          note('Sim. Os registros ficam no aparelho e a sessão é reaberta sem internet. Para uma conta conectada, o primeiro acesso e o retorno após sair exigem conexão.'),
           title('Onde vejo o estoque?'),
           note('Abra Mais e escolha Estoque / Materiais.'),
           title('Posso cancelar uma venda?'),
@@ -1244,7 +1376,7 @@ function Mobile() {
             categories,
             payments,
             ['Feira', 'Loja', 'WhatsApp'],
-            ['Comprar tinta', 'Separar encomendas'],
+            [],
           ][p - 94]
         add = () => go(99, { newName: '', target: p, list })
         body = list.map((a, i) => (
@@ -1262,13 +1394,32 @@ function Mobile() {
         break
       }
       case 98:
-        heading = 'Backup e sincronização'
+        heading = 'Sincronização'
         body = (
           <>
-            {note(
-              'Os dados desta demonstração ficam no aparelho até o aplicativo ser reiniciado.',
+            {title(statusText)}
+            {local ? note('Os dados desta empresa ficam somente neste aparelho. Não há cópia no servidor.') : (
+              <>
+                {note('Os registros são salvos no celular. Com o app aberto, o envio é automático quando a conexão volta.')}
+                {session && store.hasChanges(session.id) && note('Há alterações locais aguardando envio.')}
+                {!!syncInfo.message && note(syncInfo.message)}
+                {syncInfo.state === 'expired' && <>
+                  {note('Sua sessão online expirou. Você pode continuar trabalhando offline.')}
+                  {field('E-mail ou telefone', 'syncLogin')}
+                  {field('Senha', 'passSync')}
+                  {btn('Renovar acesso', renew)}
+                </>}
+                {syncInfo.state === 'conflict' && <>
+                  {note('Outra sessão também fez alterações. Escolha uma versão completa. As duas versões não serão combinadas.')}
+                  {btn('Manter este celular', () => confirm('Substituir dados do servidor?',
+                    'As alterações exclusivas do servidor serão perdidas.', () => applyCopy(true)))}
+                  {btn('Usar dados do servidor', () => confirm('Substituir dados deste celular?',
+                    'As alterações locais ainda não enviadas serão perdidas.', () => applyCopy(false)), true)}
+                </>}
+                {syncInfo.state === 'newer' && btn('Carregar atualização', () => applyCopy(false))}
+                {!['conflict', 'expired'].includes(syncInfo.state) && btn('Sincronizar agora', () => void synchronize(), true)}
+              </>
             )}
-            {btn('Sincronizar', () => demo('Sincronização'))}
           </>
         )
         break
@@ -1278,9 +1429,9 @@ function Mobile() {
           <>
             {field('Nome', 'newName')}
             {btn('Salvar', () => {
-              if (!v.newName) return
+              if (!v.newName?.trim() || v.list.some((name, i) => i !== v.index && name === v.newName.trim())) return Alert.alert('Confira o nome ou escolha outro.')
               const copy = [...v.list]
-              copy[v.index ?? copy.length] = v.newName
+              copy[v.index ?? copy.length] = v.newName.trim()
               patch({ [v.target]: copy, index: null })
               back()
             })}
@@ -1303,7 +1454,24 @@ function Mobile() {
           edges={['top']}
           style={{ backgroundColor: p === 18 ? purple : backgroundColor }}
         />
+        <Modal visible={Boolean(busy || dirty || failure)} transparent onRequestClose={() => {}}>
+          <View style={[flex, s.center, { backgroundColor: '#0006', padding: 24 }]}>
+            {failure && !busy ? box(
+              title('Falha ao salvar no celular'), note(failure),
+              btn('Tentar novamente', persist),
+              btn('Voltar à última gravação', () => confirm('Descartar alterações não salvas?',
+                'A última gravação no celular será restaurada.',
+                () => enter(account.current, store.read(session.id))), true),
+            ) : box(note(dirty ? 'Salvando…' : 'Aguarde…'))}
+          </View>
+        </Modal>
         <StatusBar barStyle={p === 18 ? 'light-content' : 'dark-content'} />
+        {session && p >= 18 && p !== 98 && (
+          <Tap on={() => go(98, { index: v.index })} style={[s.row, { paddingVertical: 7, justifyContent: 'center' }]}>
+            <I name={local ? 'smartphone' : syncInfo.state === 'offline' ? 'wifi-off' : 'cloud'} size={15} />
+            <T size={13} c={syncInfo.state === 'ok' ? green : ink}>{statusText}</T>
+          </Tap>
+        )}
         <KeyboardAvoidingView
           style={flex}
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
